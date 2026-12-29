@@ -1,0 +1,23 @@
+# Build outputs
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Snapshots & temporary files
+*.snapshot.json
+base.json
+after.json
+before.json
+tmp/
+.tmp/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
