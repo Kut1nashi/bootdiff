@@ -85,7 +85,52 @@ func Compare(before, after *model.Snapshot) *model.DiffReport {
 	}
 
 	report.Summary.Total = len(report.Items)
+	propagateWarnings(report, before, after)
 	return report
+}
+
+var knownCategories = map[string]bool{
+	"run":      true,
+	"winlogon": true,
+	"ifeo":     true,
+	"startup":  true,
+	"services": true,
+	"tasks":    true,
+	"profiles": true,
+}
+
+func propagateWarnings(report *model.DiffReport, before, after *model.Snapshot) {
+	catSet := make(map[string]bool)
+	record := func(side string, warnings []string) {
+		for _, w := range warnings {
+			w = strings.TrimSpace(w)
+			if w == "" {
+				continue
+			}
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s snapshot warning: %s", side, w))
+			if idx := strings.IndexByte(w, ':'); idx > 0 {
+				prefix := strings.ToLower(strings.TrimSpace(w[:idx]))
+				if knownCategories[prefix] {
+					catSet[prefix] = true
+				}
+			}
+		}
+	}
+	record("before", before.Warnings)
+	record("after", after.Warnings)
+
+	if len(catSet) > 0 {
+		cats := make([]string, 0, len(catSet))
+		for c := range catSet {
+			cats = append(cats, c)
+		}
+		sort.Strings(cats)
+		report.IncompleteCategories = cats
+		report.Warnings = append(report.Warnings, fmt.Sprintf(
+			"incomplete collection in category [%s]: REMOVED/ADDED changes in these categories may be unverified",
+			strings.Join(cats, ", "),
+		))
+	}
 }
 
 func diffFields(b, a model.Entry) []model.FieldChange {

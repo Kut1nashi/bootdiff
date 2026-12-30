@@ -100,13 +100,15 @@ func unwrapLOLBin(base, rest string, expandFn func(string) string, existsFn func
 		// Skip //B, //Nologo, etc. flags to reach the script file.
 		r := rest
 		for r != "" {
-			tok, next := splitFirstToken(r, existsFn)
-			if strings.HasPrefix(tok, "//") || strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "/") && len(tok) <= 3 {
+			tok, next := splitFlagToken(r)
+			if strings.HasPrefix(tok, "//") || strings.HasPrefix(tok, "-") || (strings.HasPrefix(tok, "/") && len(tok) <= 3) {
 				r = strings.TrimSpace(next)
 				continue
 			}
-			if tok != "" && !isURIScheme(tok) {
-				return tok
+			// Re-parse the script target from r using splitFirstToken so unquoted paths with spaces work.
+			script, _ := splitFirstToken(r, existsFn)
+			if script != "" && !isURIScheme(script) {
+				return script
 			}
 			break
 		}
@@ -116,10 +118,10 @@ func unwrapLOLBin(base, rest string, expandFn func(string) string, existsFn func
 			return tok
 		}
 	case "powershell.exe", "powershell", "pwsh.exe", "pwsh":
-		// Extract path after -File / -f if present.
+		// Extract path after -File / -f if present; scan flags strictly on whitespace/quotes.
 		r := rest
 		for r != "" {
-			tok, next := splitFirstToken(r, existsFn)
+			tok, next := splitFlagToken(r)
 			low := strings.ToLower(tok)
 			if low == "-file" || low == "-f" {
 				script, _ := splitFirstToken(strings.TrimSpace(next), existsFn)
@@ -148,6 +150,28 @@ func unwrapLOLBin(base, rest string, expandFn func(string) string, existsFn func
 		}
 	}
 	return ""
+}
+
+// splitFlagToken splits the first token strictly on quotes or whitespace.
+// Unlike splitFirstToken, it never probes multi-word prefixes as file paths,
+// preventing CLI flags plus a trailing script name from being swallowed as one token.
+func splitFlagToken(s string) (token, rest string) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", ""
+	}
+	if s[0] == '"' {
+		end := strings.IndexByte(s[1:], '"')
+		if end >= 0 {
+			return s[1 : 1+end], strings.TrimSpace(s[1+end+1:])
+		}
+		return s[1:], ""
+	}
+	idx := strings.IndexAny(s, " \t")
+	if idx < 0 {
+		return s, ""
+	}
+	return s[:idx], strings.TrimSpace(s[idx+1:])
 }
 
 // splitFirstToken extracts the first token from a Windows command line.

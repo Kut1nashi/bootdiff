@@ -27,6 +27,14 @@ func TestResolveTargetPath(t *testing.T) {
 	if err := os.WriteFile(scriptVBS, []byte("wscript"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	scriptPS1Spaced := filepath.Join(spacedDir, "my report.ps1")
+	if err := os.WriteFile(scriptPS1Spaced, []byte("Write-Host ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scriptPS1Simple := filepath.Join(spacedDir, "run.ps1")
+	if err := os.WriteFile(scriptPS1Simple, []byte("Write-Host ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	expand := func(s string) string {
 		return strings.ReplaceAll(s, "%CUSTOMDIR%", spacedDir)
@@ -63,6 +71,26 @@ func TestResolveTargetPath(t *testing.T) {
 			want: scriptVBS,
 		},
 		{
+			name: "wscript unwraps unquoted script with spaces after flags",
+			cmd:  `wscript.exe //B //Nologo ` + scriptPS1Spaced,
+			want: scriptPS1Spaced,
+		},
+		{
+			name: "powershell unquoted script with spaces after flags",
+			cmd:  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ` + scriptPS1Spaced,
+			want: scriptPS1Spaced,
+		},
+		{
+			name: "powershell quoted script with spaces after flags",
+			cmd:  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "` + scriptPS1Spaced + `"`,
+			want: scriptPS1Spaced,
+		},
+		{
+			name: "powershell simple -File script",
+			cmd:  `powershell.exe -File ` + scriptPS1Simple,
+			want: scriptPS1Simple,
+		},
+		{
 			name: "cmd /c unwraps inner target",
 			cmd:  `cmd.exe /c "` + spacedExe + `"`,
 			want: spacedExe,
@@ -77,6 +105,41 @@ func TestResolveTargetPath(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ResolveTargetPath(tc.cmd, expand, defaultFileExists)
+			if !strings.EqualFold(got, tc.want) {
+				t.Fatalf("ResolveTargetPath(%q) = %q, want %q", tc.cmd, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveTargetPathPowerShellFlagsNotSwallowed(t *testing.T) {
+	// Even when the script does not exist on disk, flags + script must not be swallowed
+	// as a single token that falls back to powershell.exe.
+	neverExists := func(string) bool { return false }
+	tests := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{
+			name: "unquoted with spaces",
+			cmd:  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Reports\my report.ps1`,
+			want: `C:\Reports\my report.ps1`,
+		},
+		{
+			name: "quoted with spaces",
+			cmd:  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Reports\my report.ps1"`,
+			want: `C:\Reports\my report.ps1`,
+		},
+		{
+			name: "simple -File",
+			cmd:  `powershell.exe -File C:\Reports\run.ps1`,
+			want: `C:\Reports\run.ps1`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveTargetPath(tc.cmd, nil, neverExists)
 			if !strings.EqualFold(got, tc.want) {
 				t.Fatalf("ResolveTargetPath(%q) = %q, want %q", tc.cmd, got, tc.want)
 			}

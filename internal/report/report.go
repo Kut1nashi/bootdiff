@@ -197,6 +197,9 @@ func renderDiffTerminal(w io.Writer, dr *model.DiffReport, color bool) error {
 		colorize(ansiYellow, fmt.Sprintf("~%d modified", dr.Summary.Modified), color),
 		dr.Summary.Total,
 	)
+	for _, warn := range dr.Warnings {
+		fmt.Fprintf(w, "%s %s\n", colorize(ansiYellow, "[WARN]", color), warn)
+	}
 	if len(dr.Items) == 0 {
 		fmt.Fprintln(w, "No persistence changes detected.")
 		return nil
@@ -237,6 +240,13 @@ func renderDiffMarkdown(w io.Writer, dr *model.DiffReport) error {
 	fmt.Fprintf(w, "- **After**: %s\n", snapshotDesc(dr.AfterLabel, dr.AfterTime.Format("2006-01-02T15:04:05Z07:00")))
 	fmt.Fprintf(w, "- **Summary**: +%d added, -%d removed, ~%d modified (total=%d)\n\n",
 		dr.Summary.Added, dr.Summary.Removed, dr.Summary.Modified, dr.Summary.Total)
+	if len(dr.Warnings) > 0 {
+		fmt.Fprintf(w, "## Warnings\n\n")
+		for _, warn := range dr.Warnings {
+			fmt.Fprintf(w, "- %s\n", warn)
+		}
+		fmt.Fprintln(w)
+	}
 	if len(dr.Items) == 0 {
 		fmt.Fprintf(w, "No persistence changes detected.\n")
 		return nil

@@ -128,6 +128,8 @@ func regQueryValue(handle uintptr, name string) (valType uint32, data []byte, rc
 	if err != nil {
 		return 0, nil, errFileNotFound
 	}
+	defer runtime.KeepAlive(namePtr)
+
 	var typ uint32
 	var size uint32
 	ret, _, _ := procRegQueryValueExW.Call(
@@ -138,7 +140,6 @@ func regQueryValue(handle uintptr, name string) (valType uint32, data []byte, rc
 		0,
 		uintptr(unsafe.Pointer(&size)),
 	)
-	runtime.KeepAlive(namePtr)
 	runtime.KeepAlive(&typ)
 	runtime.KeepAlive(&size)
 	if ret != errSuccess {
@@ -147,42 +148,57 @@ func regQueryValue(handle uintptr, name string) (valType uint32, data []byte, rc
 	if size == 0 {
 		return typ, nil, errSuccess
 	}
-	buf := make([]byte, size)
-	ret, _, _ = procRegQueryValueExW.Call(
-		handle,
-		uintptr(unsafe.Pointer(namePtr)),
-		0,
-		uintptr(unsafe.Pointer(&typ)),
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(unsafe.Pointer(&size)),
-	)
-	runtime.KeepAlive(namePtr)
-	runtime.KeepAlive(&typ)
-	runtime.KeepAlive(buf)
-	runtime.KeepAlive(&size)
-	if ret != errSuccess {
-		return typ, nil, ret
+
+	// Retry if the value grows between the size query and the read call.
+	for attempt := 0; attempt < 4; attempt++ {
+		buf := make([]byte, size)
+		bufSize := size
+		ret, _, _ = procRegQueryValueExW.Call(
+			handle,
+			uintptr(unsafe.Pointer(namePtr)),
+			0,
+			uintptr(unsafe.Pointer(&typ)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&bufSize)),
+		)
+		runtime.KeepAlive(&typ)
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(&bufSize)
+		if ret == errSuccess {
+			return typ, buf[:bufSize], errSuccess
+		}
+		if ret != errMoreData {
+			return typ, nil, ret
+		}
+		if bufSize > size {
+			size = bufSize
+		} else {
+			size *= 2
+		}
 	}
-	return typ, buf[:size], errSuccess
+	return typ, nil, errMoreData
 }
 
-func regQueryString(handle uintptr, name string) (string, bool) {
+func regQueryString(handle uintptr, name string) (string, uintptr) {
 	typ, data, rc := regQueryValue(handle, name)
 	if rc != errSuccess {
-		return "", false
+		return "", rc
 	}
 	if typ != regSZ && typ != regExpandSZ && typ != regMultiSZ {
-		return "", false
+		return "", errSuccess
 	}
-	return decodeRegString(typ, data), true
+	return decodeRegString(typ, data), errSuccess
 }
 
-func regQueryDWord(handle uintptr, name string) (uint32, bool) {
+func regQueryDWord(handle uintptr, name string) (uint32, uintptr) {
 	typ, data, rc := regQueryValue(handle, name)
-	if rc != errSuccess || typ != regDWord || len(data) < 4 {
-		return 0, false
+	if rc != errSuccess {
+		return 0, rc
 	}
-	return binary.LittleEndian.Uint32(data[:4]), true
+	if typ != regDWord || len(data) < 4 {
+		return 0, errMoreData
+	}
+	return binary.LittleEndian.Uint32(data[:4]), errSuccess
 }
 
 func decodeRegString(typ uint32, data []byte) string {
@@ -371,9 +387,13 @@ func collectWinlogon() ([]model.Entry, []string) {
 	defer regClose(h)
 
 	var entries []model.Entry
+	var warnings []string
 	for _, valName := range []string{"Shell", "Userinit"} {
-		val, ok := regQueryString(h, valName)
-		if !ok {
+		val, rc := regQueryString(h, valName)
+		if rc != errSuccess {
+			if rc != errFileNotFound {
+				warnings = append(warnings, fmt.Sprintf("winlogon: cannot read %s\\%s (winerr %d)", loc, valName, rc))
+			}
 			continue
 		}
 		val = strings.TrimSpace(val)
@@ -388,7 +408,7 @@ func collectWinlogon() ([]model.Entry, []string) {
 			Enabled:  true,
 		})
 	}
-	return entries, nil
+	return entries, warnings
 }
 
 func collectIFEO() ([]model.Entry, []string) {
@@ -410,15 +430,29 @@ func collectIFEO() ([]model.Entry, []string) {
 	}
 
 	var entries []model.Entry
+	var failedCount int
+	var firstFailed string
 	for _, sk := range subKeys {
 		fullSub := baseSubKey + `\` + sk
 		sh, src := regOpenRead(hkeyLocalMachine, fullSub)
 		if src != errSuccess {
+			if src != errFileNotFound {
+				failedCount++
+				if firstFailed == "" {
+					firstFailed = fmt.Sprintf("%s (winerr %d)", sk, src)
+				}
+			}
 			continue
 		}
-		dbg, ok := regQueryString(sh, "Debugger")
+		dbg, drc := regQueryString(sh, "Debugger")
 		regClose(sh)
-		if !ok {
+		if drc != errSuccess {
+			if drc != errFileNotFound {
+				failedCount++
+				if firstFailed == "" {
+					firstFailed = fmt.Sprintf("%s\\Debugger (winerr %d)", sk, drc)
+				}
+			}
 			continue
 		}
 		dbg = strings.TrimSpace(dbg)
@@ -432,6 +466,9 @@ func collectIFEO() ([]model.Entry, []string) {
 			Command:  dbg,
 			Enabled:  true,
 		})
+	}
+	if failedCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("ifeo: failed to read %d subkey(s)/value(s) (first: %s)", failedCount, firstFailed))
 	}
 	return entries, warnings
 }
@@ -457,14 +494,32 @@ func collectAutoServices(allServices, skipMicrosoft bool) ([]model.Entry, []stri
 	}
 
 	var entries []model.Entry
+	var failedCount int
+	var firstFailed string
 	for _, sk := range subKeys {
 		fullSub := baseSubKey + `\` + sk
 		sh, src := regOpenRead(hkeyLocalMachine, fullSub)
 		if src != errSuccess {
+			if src != errFileNotFound {
+				failedCount++
+				if firstFailed == "" {
+					firstFailed = fmt.Sprintf("%s (winerr %d)", sk, src)
+				}
+			}
 			continue
 		}
-		start, ok := regQueryDWord(sh, "Start")
-		if !ok || start != 2 {
+		start, srcStart := regQueryDWord(sh, "Start")
+		if srcStart != errSuccess {
+			regClose(sh)
+			if srcStart != errFileNotFound {
+				failedCount++
+				if firstFailed == "" {
+					firstFailed = fmt.Sprintf("%s\\Start (winerr %d)", sk, srcStart)
+				}
+			}
+			continue
+		}
+		if start != 2 {
 			regClose(sh)
 			continue
 		}
@@ -474,10 +529,17 @@ func collectAutoServices(allServices, skipMicrosoft bool) ([]model.Entry, []stri
 			regClose(sh)
 			continue
 		}
-		imgPath, _ := regQueryString(sh, "ImagePath")
+		imgPath, srcImg := regQueryString(sh, "ImagePath")
 		displayName, _ := regQueryString(sh, "DisplayName")
 		regClose(sh)
 
+		if srcImg != errSuccess && srcImg != errFileNotFound {
+			failedCount++
+			if firstFailed == "" {
+				firstFailed = fmt.Sprintf("%s\\ImagePath (winerr %d)", sk, srcImg)
+			}
+			continue
+		}
 		imgPath = strings.TrimSpace(imgPath)
 		if imgPath == "" {
 			continue
@@ -500,6 +562,9 @@ func collectAutoServices(allServices, skipMicrosoft bool) ([]model.Entry, []stri
 			ServiceType: svcType,
 			Enabled:     true,
 		})
+	}
+	if failedCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("services: failed to read %d subkey(s)/value(s) (first: %s)", failedCount, firstFailed))
 	}
 	return entries, warnings
 }

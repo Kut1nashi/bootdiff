@@ -158,12 +158,14 @@ type DiffSummary struct {
 
 // DiffReport is the full output of comparing two snapshots.
 type DiffReport struct {
-	BeforeLabel string      `json:"before_label,omitempty"`
-	BeforeTime  time.Time   `json:"before_time"`
-	BeforeHost  string      `json:"before_host,omitempty"`
-	AfterLabel  string      `json:"after_label,omitempty"`
-	AfterTime   time.Time   `json:"after_time"`
-	AfterHost   string      `json:"after_host,omitempty"`
-	Summary     DiffSummary `json:"summary"`
-	Items       []DiffItem  `json:"items"`
+	BeforeLabel          string      `json:"before_label,omitempty"`
+	BeforeTime           time.Time   `json:"before_time"`
+	BeforeHost           string      `json:"before_host,omitempty"`
+	AfterLabel           string      `json:"after_label,omitempty"`
+	AfterTime            time.Time   `json:"after_time"`
+	AfterHost            string      `json:"after_host,omitempty"`
+	IncompleteCategories []string    `json:"incomplete_categories,omitempty"`
+	Warnings             []string    `json:"warnings,omitempty"`
+	Summary              DiffSummary `json:"summary"`
+	Items                []DiffItem  `json:"items"`
 }

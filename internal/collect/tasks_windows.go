@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -24,15 +25,40 @@ func collectScheduledTasks(includeMicrosoft bool) ([]model.Entry, []string) {
 		return nil, []string{fmt.Sprintf("tasks: schtasks.exe failed (continuing without tasks): %v", err)}
 	}
 	text := decodeConsoleBytes(out)
-	entries, warn := parseSchtasksCSV(text, includeMicrosoft)
-	var warnings []string
-	if warn != "" {
-		warnings = append(warnings, warn)
-	}
-	return entries, warnings
+	return parseSchtasksCSV(text, includeMicrosoft)
 }
 
-func parseSchtasksCSV(text string, includeMicrosoft bool) ([]model.Entry, string) {
+type taskStateKind int
+
+const (
+	taskStateUnknown taskStateKind = iota
+	taskStateEnabled
+	taskStateDisabled
+)
+
+func classifyTaskState(raw string) taskStateKind {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return taskStateUnknown
+	}
+	if s == "disabled" || strings.Contains(s, "禁用") || strings.Contains(s, "停用") {
+		return taskStateDisabled
+	}
+	if s == "enabled" || s == "ready" || s == "running" || s == "queued" ||
+		strings.Contains(s, "已启用") || strings.Contains(s, "就绪") || strings.Contains(s, "正在运行") {
+		return taskStateEnabled
+	}
+	return taskStateUnknown
+}
+
+type taskGroup struct {
+	taskName string
+	actions  []string
+	seenAct  map[string]bool
+	enabled  bool
+}
+
+func parseSchtasksCSV(text string, includeMicrosoft bool) ([]model.Entry, []string) {
 	// Strip UTF-8 BOM if present.
 	text = strings.TrimPrefix(text, "\uFEFF")
 	r := csv.NewReader(bytes.NewBufferString(text))
@@ -41,16 +67,19 @@ func parseSchtasksCSV(text string, includeMicrosoft bool) ([]model.Entry, string
 
 	header, err := r.Read()
 	if err != nil {
-		return nil, fmt.Sprintf("tasks: failed to parse schtasks CSV header: %v", err)
+		return nil, []string{fmt.Sprintf("tasks: failed to parse schtasks CSV header: %v", err)}
 	}
 
 	idxName, idxRun, idxState := findSchtasksColumns(header)
 	if idxName < 0 || idxRun < 0 {
-		return nil, "tasks: unrecognized schtasks CSV format; skipping scheduled tasks"
+		return nil, []string{"tasks: unrecognized schtasks CSV format; skipping scheduled tasks"}
 	}
 
-	seen := make(map[string]bool)
-	var entries []model.Entry
+	groups := make(map[string]*taskGroup)
+	var skippedRows int
+	var unknownStateRows int
+	var firstUnknownState string
+	missingStateCol := idxState < 0
 
 	for {
 		rec, err := r.Read()
@@ -58,9 +87,11 @@ func parseSchtasksCSV(text string, includeMicrosoft bool) ([]model.Entry, string
 			break
 		}
 		if err != nil {
+			skippedRows++
 			continue
 		}
 		if idxName >= len(rec) || idxRun >= len(rec) {
+			skippedRows++
 			continue
 		}
 
@@ -78,33 +109,84 @@ func parseSchtasksCSV(text string, includeMicrosoft bool) ([]model.Entry, string
 			continue
 		}
 
-		enabled := true
+		stateKind := taskStateUnknown
 		if idxState >= 0 && idxState < len(rec) {
-			state := strings.ToLower(strings.TrimSpace(rec[idxState]))
-			if state == "disabled" || strings.Contains(state, "禁用") || strings.Contains(state, "停用") {
-				enabled = false
+			rawState := strings.TrimSpace(rec[idxState])
+			stateKind = classifyTaskState(rawState)
+			if stateKind == taskStateUnknown {
+				unknownStateRows++
+				if firstUnknownState == "" {
+					firstUnknownState = rawState
+				}
 			}
+		} else {
+			unknownStateRows++
 		}
-		if !enabled {
+		if stateKind == taskStateDisabled {
 			continue
 		}
 
-		dedupKey := strings.ToLower(taskName) + "|" + strings.ToLower(taskToRun)
-		if seen[dedupKey] {
-			continue
+		gKey := strings.ToLower(taskName)
+		g, ok := groups[gKey]
+		if !ok {
+			g = &taskGroup{
+				taskName: taskName,
+				seenAct:  make(map[string]bool),
+			}
+			groups[gKey] = g
 		}
-		seen[dedupKey] = true
+		// Only mark the entry as confirmed enabled when at least one row reported an explicit enabled state.
+		if stateKind == taskStateEnabled {
+			g.enabled = true
+		}
 
-		folder, name := splitTaskPath(taskName)
+		actKey := strings.ToLower(taskToRun)
+		if !g.seenAct[actKey] {
+			g.seenAct[actKey] = true
+			g.actions = append(g.actions, taskToRun)
+		}
+	}
+
+	keys := make([]string, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	entries := make([]model.Entry, 0, len(keys))
+	for _, k := range keys {
+		g := groups[k]
+		sort.Slice(g.actions, func(i, j int) bool {
+			li, lj := strings.ToLower(g.actions[i]), strings.ToLower(g.actions[j])
+			if li != lj {
+				return li < lj
+			}
+			return g.actions[i] < g.actions[j]
+		})
+		folder, name := splitTaskPath(g.taskName)
 		entries = append(entries, model.Entry{
 			Category: CategoryTasks,
 			Location: folder,
 			Name:     name,
-			Command:  taskToRun,
-			Enabled:  true,
+			Command:  strings.Join(g.actions, " ; "),
+			Enabled:  g.enabled,
 		})
 	}
-	return entries, ""
+
+	var warnings []string
+	if skippedRows > 0 {
+		warnings = append(warnings, fmt.Sprintf("tasks: skipped %d malformed CSV row(s)", skippedRows))
+	}
+	if missingStateCol {
+		warnings = append(warnings, "tasks: scheduled task state column not found; task enablement is unconfirmed")
+	} else if unknownStateRows > 0 {
+		if firstUnknownState != "" {
+			warnings = append(warnings, fmt.Sprintf("tasks: %d row(s) had missing or unrecognized task state (first: %q); marked unconfirmed (enabled=false)", unknownStateRows, firstUnknownState))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("tasks: %d row(s) had missing task state; marked unconfirmed (enabled=false)", unknownStateRows))
+		}
+	}
+	return entries, warnings
 }
 
 func findSchtasksColumns(header []string) (idxName, idxRun, idxState int) {

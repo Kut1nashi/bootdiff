@@ -2,6 +2,7 @@ package diff
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,5 +127,33 @@ func TestSnapshotJSONRoundTripAndDiff(t *testing.T) {
 	}
 	if !sawSHA {
 		t.Fatalf("expected TargetSHA256 change for TamperedSvc, got %+v", rep.Items)
+	}
+}
+
+func TestComparePropagatesIncompleteWarnings(t *testing.T) {
+	before := &model.Snapshot{
+		Warnings: []string{"services: failed to read 2 subkey(s)/value(s) (first: ProtectedSvc (winerr 5))"},
+		Entries: []model.Entry{
+			{Category: "services", Location: `HKLM\SYSTEM\CurrentControlSet\Services`, Name: "SvcA", Command: `C:\a.exe`, Enabled: true},
+		},
+	}
+	after := &model.Snapshot{
+		Warnings: []string{"tasks: skipped 1 malformed CSV row(s)"},
+		Entries:  []model.Entry{},
+	}
+
+	rep := Compare(before, after)
+	if len(rep.IncompleteCategories) != 2 || rep.IncompleteCategories[0] != "services" || rep.IncompleteCategories[1] != "tasks" {
+		t.Fatalf("unexpected IncompleteCategories: %+v", rep.IncompleteCategories)
+	}
+	joined := strings.Join(rep.Warnings, "\n")
+	if !strings.Contains(joined, "before snapshot warning: services:") {
+		t.Fatalf("expected before services warning in report warnings, got %+v", rep.Warnings)
+	}
+	if !strings.Contains(joined, "after snapshot warning: tasks:") {
+		t.Fatalf("expected after tasks warning in report warnings, got %+v", rep.Warnings)
+	}
+	if !strings.Contains(joined, "REMOVED/ADDED changes in these categories may be unverified") {
+		t.Fatalf("expected incomplete category disclaimer in report warnings, got %+v", rep.Warnings)
 	}
 }
